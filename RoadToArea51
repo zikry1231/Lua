@@ -1,0 +1,736 @@
+-- [[ UTILITY INTERFACE MODULE ]]
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local Camera = Workspace.CurrentCamera
+
+local LocalPlayer = Players.LocalPlayer
+
+-- [[ SETTINGS ]]
+local Settings = {
+	ItemMarker = false,
+	EntityMarker = false,
+	AimHelper = false,
+	HelperFocus = "Weakpoint", -- Head, Weakpoint
+	ZoneScale = 6,
+	AimPredict = false,
+	PredictFocus = "Weakpoint", -- Head, Body, Weakpoint
+	PredictEase = 0.2,
+	ShowArea = false,
+	AreaRadius = 140,
+
+	SteadySpeed = false,
+	SpeedValue = 28,
+	AirStep = false,
+	GlideMode = false,
+	GlideSpeed = 50,
+	MountGlide = false,
+	MountGlideSpeed = 80,
+	PhaseWalk = false,
+
+	ClearView = false,
+	FrameBoost = false,
+}
+
+-- [[ INTERFACE ]]
+local Window = Rayfield:CreateWindow({
+	Name = "Field Utility | Controls",
+	LoadingTitle = "Loading Interface...",
+	LoadingSubtitle = "Touch & Analog Ready",
+	ConfigurationSaving = {
+		Enabled = false,
+	},
+})
+
+-- [[ HELPERS ]]
+local function getCharacter()
+	return LocalPlayer.Character
+end
+
+local function getRootPart()
+	local char = getCharacter()
+	return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart"))
+end
+
+local function getHumanoid()
+	local char = getCharacter()
+	return char and char:FindFirstChildWhichIsA("Humanoid")
+end
+
+local function getMountRoot()
+	local hum = getHumanoid()
+	local seat = hum and hum.SeatPart
+	if not seat or not seat:IsA("BasePart") then
+		return nil, nil
+	end
+
+	local mountModel = seat:FindFirstAncestorOfClass("Model")
+	local root = seat
+
+	if mountModel then
+		if mountModel.PrimaryPart then
+			root = mountModel.PrimaryPart
+		else
+			local bestPart = seat
+			local bestVolume = seat.Size.X * seat.Size.Y * seat.Size.Z
+			for _, obj in ipairs(mountModel:GetDescendants()) do
+				if obj:IsA("BasePart") and not obj.Anchored then
+					local vol = obj.Size.X * obj.Size.Y * obj.Size.Z
+					if vol > bestVolume then
+						bestVolume = vol
+						bestPart = obj
+					end
+				end
+			end
+			root = bestPart
+		end
+	end
+
+	return root, mountModel
+end
+
+local FocusTags = {
+	"Head", "Eye", "Tongue", "Vein", "Core", "Weak", "F1", "F2", "F3", "F4", "F5", "WormBody", "GazerEye", "MawTongue"
+}
+
+local function hasFocusTag(part: BasePart)
+	local nameLower = string.lower(part.Name)
+	for _, tag in ipairs(FocusTags) do
+		if string.find(nameLower, string.lower(tag)) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isFriendlyOrPlayer(obj: Instance, model: Model?): boolean
+	local myChar = getCharacter()
+	if myChar and (obj:IsDescendantOf(myChar) or model == myChar) then
+		return true
+	end
+
+	if model and Players:GetPlayerFromCharacter(model) then
+		return true
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character and (obj:IsDescendantOf(plr.Character) or model == plr.Character) then
+			return true
+		end
+	end
+
+	local entities = Workspace:FindFirstChild("Entities")
+	local playersFolder = entities and entities:FindFirstChild("Players")
+	if playersFolder and obj:IsDescendantOf(playersFolder) then
+		return true
+	end
+
+	local alliesFolder = Workspace:FindFirstChild("R51Allies")
+	if alliesFolder and obj:IsDescendantOf(alliesFolder) then
+		return true
+	end
+
+	return false
+end
+
+local function scanTargets()
+	local list = {}
+	local groups = {
+		Workspace:FindFirstChild("Zombies"),
+		Workspace:FindFirstChild("R51Enemies"),
+		Workspace:FindFirstChild("Worm"),
+		Workspace:FindFirstChild("Gazer"),
+		Workspace:FindFirstChild("Maw"),
+		Workspace:FindFirstChild("Hitboxes"),
+		Workspace:FindFirstChild("MawTargets"),
+		Workspace:FindFirstChild("GazerHit"),
+		Workspace:FindFirstChild("WormTargets"),
+	}
+	local entities = Workspace:FindFirstChild("Entities")
+	if entities and entities:FindFirstChild("Creatures") then
+		table.insert(groups, entities.Creatures)
+	end
+
+	for _, group in ipairs(groups) do
+		if group then
+			for _, obj in ipairs(group:GetDescendants()) do
+				if obj:IsA("BasePart") and obj.Size.Magnitude > 0.2 then
+					local parentModel = obj:FindFirstAncestorOfClass("Model")
+					if not isFriendlyOrPlayer(obj, parentModel) then
+						local hum = parentModel and parentModel:FindFirstChildWhichIsA("Humanoid")
+						if not hum or hum.Health > 0 then
+							table.insert(list, {
+								Part = obj,
+								Model = parentModel or obj,
+								IsFocus = hasFocusTag(obj),
+								IsHead = string.lower(obj.Name) == "head",
+							})
+						end
+					end
+				end
+			end
+		end
+	end
+	return list
+end
+
+local function pickTarget(mode: string, useArea: boolean)
+	local chosen = nil
+	local bestDist = useArea and Settings.AreaRadius or math.huge
+	local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+	for _, entry in ipairs(scanTargets()) do
+		local part = entry.Part
+		local ok = false
+		if mode == "Head" then
+			ok = entry.IsHead or entry.IsFocus
+		elseif mode == "Weakpoint" then
+			ok = entry.IsFocus or entry.IsHead
+		else
+			ok = true
+		end
+
+		if ok and part and part.Parent then
+			local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+			if onScreen and screenPos.Z > 0 then
+				local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+				if dist <= bestDist then
+					bestDist = dist
+					chosen = part
+				end
+			end
+		end
+	end
+
+	return chosen
+end
+
+-- [[ OVERLAY MARKERS ]]
+local MarkerGroup = Instance.new("Folder")
+MarkerGroup.Name = "OverlayMarkers"
+MarkerGroup.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local ActiveMarkers = {}
+
+local function clearSingleMarker(part: BasePart)
+	local info = ActiveMarkers[part]
+	if info then
+		if info.Gui then
+			info.Gui:Destroy()
+		end
+		ActiveMarkers[part] = nil
+	end
+end
+
+local function clearAllMarkers()
+	for part in pairs(ActiveMarkers) do
+		clearSingleMarker(part)
+	end
+	MarkerGroup:ClearAllChildren()
+end
+
+local function makeMarker(adornee: BasePart, caption: string, tint: Color3)
+	if not adornee or not adornee.Parent or ActiveMarkers[adornee] then return end
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "MarkerTag"
+	bb.Adornee = adornee
+	bb.Size = UDim2.new(0, 140, 0, 38)
+	bb.AlwaysOnTop = true
+	bb.Parent = MarkerGroup
+
+	local dot = Instance.new("Frame")
+	dot.Name = "Point"
+	dot.AnchorPoint = Vector2.new(0.5, 0.5)
+	dot.Position = UDim2.new(0.5, 0, 0.65, 0)
+	dot.Size = UDim2.fromOffset(7, 7)
+	dot.BackgroundColor3 = tint
+	dot.BorderSizePixel = 0
+	dot.Parent = bb
+
+	local dotCorner = Instance.new("UICorner")
+	dotCorner.CornerRadius = UDim.new(1, 0)
+	dotCorner.Parent = dot
+
+	local dotStroke = Instance.new("UIStroke")
+	dotStroke.Color = Color3.new(0, 0, 0)
+	dotStroke.Thickness = 1
+	dotStroke.Parent = dot
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Name = "Caption"
+	lbl.AnchorPoint = Vector2.new(0.5, 1)
+	lbl.Position = UDim2.new(0.5, 0, 0.52, 0)
+	lbl.Size = UDim2.new(1, 0, 0, 18)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = caption
+	lbl.TextColor3 = tint
+	lbl.TextStrokeTransparency = 0.25
+	lbl.TextSize = 12
+	lbl.Font = Enum.Font.GothamBold
+	lbl.Parent = bb
+
+	ActiveMarkers[adornee] = {
+		Gui = bb,
+		Label = lbl,
+		Title = caption,
+	}
+end
+
+local GearNames = {
+	["AK-47"] = true, ["AWM"] = true, ["Auto Shotgun"] = true, ["Barrett M82"] = true,
+	["DMR"] = true, ["Desert Eagle"] = true, ["Double Barrel"] = true, ["Glock 19"] = true,
+	["Hunting Rifle"] = true, ["LMG"] = true, ["M32 MGL"] = true, ["MAC-10"] = true,
+	["MP5"] = true, ["P90"] = true, ["RPG-7"] = true, ["Revolver"] = true,
+	["Scar-H"] = true, ["Six-EighT"] = true, ["TEC-9"] = true, ["Uzi"] = true
+}
+
+local function refreshMarkers()
+	if not Settings.ItemMarker and not Settings.EntityMarker then
+		clearAllMarkers()
+		return
+	end
+
+	local validParts = {}
+
+	if Settings.EntityMarker then
+		for _, entry in ipairs(scanTargets()) do
+			if entry.IsFocus or entry.IsHead then
+				validParts[entry.Part] = true
+				makeMarker(entry.Part, entry.Model.Name, Color3.fromRGB(255, 75, 75))
+			end
+		end
+	end
+
+	if Settings.ItemMarker then
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("BasePart") and obj.Transparency < 1 then
+				local parentModel = obj:FindFirstAncestorOfClass("Model")
+				if not isFriendlyOrPlayer(obj, parentModel) then
+					local n = obj.Name
+					local lower = string.lower(n)
+					local isGear = GearNames[n] or (obj.Parent and GearNames[obj.Parent.Name])
+					local isSupply = string.find(lower, "ammo") or string.find(lower, "loot") or string.find(lower, "furniture") or string.find(lower, "item") or string.find(lower, "crate")
+					if isGear or isSupply then
+						validParts[obj] = true
+						local labelText = isGear and (GearNames[n] and n or obj.Parent.Name) or n
+						makeMarker(obj, labelText, isGear and Color3.fromRGB(255, 200, 60) or Color3.fromRGB(80, 225, 255))
+					end
+				end
+			end
+		end
+	end
+
+	for part in pairs(ActiveMarkers) do
+		if not part or not part.Parent or not validParts[part] then
+			clearSingleMarker(part)
+		end
+	end
+end
+
+task.spawn(function()
+	while task.wait(1.5) do
+		refreshMarkers()
+	end
+end)
+
+-- [[ AREA RING ]]
+local AreaGui = Instance.new("ScreenGui")
+AreaGui.Name = "AreaRingGui"
+AreaGui.ResetOnSpawn = false
+AreaGui.IgnoreGuiInset = true
+AreaGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local AreaRing = Instance.new("Frame")
+AreaRing.Name = "AreaRing"
+AreaRing.AnchorPoint = Vector2.new(0.5, 0.5)
+AreaRing.Position = UDim2.fromScale(0.5, 0.5)
+AreaRing.BackgroundTransparency = 1
+AreaRing.Visible = false
+AreaRing.Parent = AreaGui
+
+local AreaStroke = Instance.new("UIStroke")
+AreaStroke.Color = Color3.fromRGB(255, 90, 90)
+AreaStroke.Thickness = 2
+AreaStroke.Parent = AreaRing
+
+local AreaCorner = Instance.new("UICorner")
+AreaCorner.CornerRadius = UDim.new(1, 0)
+AreaCorner.Parent = AreaRing
+
+local function refreshAreaRing()
+	AreaRing.Visible = Settings.ShowArea
+	AreaRing.Size = UDim2.fromOffset(Settings.AreaRadius * 2, Settings.AreaRadius * 2)
+end
+
+-- [[ FLOATING GLIDE TOGGLE (TOP-RIGHT) ]]
+local GlideGui = Instance.new("ScreenGui")
+GlideGui.Name = "GlideToggleGui"
+GlideGui.ResetOnSpawn = false
+GlideGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local GlideBtn = Instance.new("TextButton")
+GlideBtn.Name = "GlideToggle"
+GlideBtn.Size = UDim2.fromOffset(96, 36)
+GlideBtn.Position = UDim2.new(1, -112, 0, 14)
+GlideBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+GlideBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+GlideBtn.Font = Enum.Font.GothamBold
+GlideBtn.TextSize = 13
+GlideBtn.Text = "GLIDE: OFF"
+GlideBtn.Active = true
+GlideBtn.Parent = GlideGui
+
+local GlideCorner = Instance.new("UICorner")
+GlideCorner.CornerRadius = UDim.new(0, 8)
+GlideCorner.Parent = GlideBtn
+
+local GlideStroke = Instance.new("UIStroke")
+GlideStroke.Color = Color3.fromRGB(120, 120, 255)
+GlideStroke.Thickness = 1.5
+GlideStroke.Parent = GlideBtn
+
+local dragging = false
+local dragStart, startPos
+
+GlideBtn.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = GlideBtn.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		GlideBtn.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+local function setGlideState(state: boolean)
+	Settings.GlideMode = state
+	GlideBtn.Text = state and "GLIDE: ON" or "GLIDE: OFF"
+	GlideBtn.BackgroundColor3 = state and Color3.fromRGB(40, 140, 90) or Color3.fromRGB(35, 35, 45)
+end
+
+GlideBtn.MouseButton1Click:Connect(function()
+	setGlideState(not Settings.GlideMode)
+end)
+
+-- [[ AIM HELPER ZONE SCALING ]]
+local BaseZones = {}
+
+local function resetZones()
+	for part, origSize in pairs(BaseZones) do
+		if part and part.Parent then
+			part.Size = origSize
+			part.Transparency = 1
+		end
+	end
+	table.clear(BaseZones)
+end
+
+local function refreshHelperZones()
+	if not Settings.AimHelper then
+		resetZones()
+		return
+	end
+
+	local activeParts = {}
+	for _, entry in ipairs(scanTargets()) do
+		local valid = (Settings.HelperFocus == "Head" and (entry.IsHead or entry.IsFocus))
+			or (Settings.HelperFocus == "Weakpoint" and (entry.IsFocus or entry.IsHead))
+
+		if valid and entry.Part and entry.Part.Parent and not isFriendlyOrPlayer(entry.Part, entry.Model) then
+			activeParts[entry.Part] = true
+			if not BaseZones[entry.Part] then
+				BaseZones[entry.Part] = entry.Part.Size
+			end
+			entry.Part.Size = Vector3.new(Settings.ZoneScale, Settings.ZoneScale, Settings.ZoneScale)
+			entry.Part.CanCollide = false
+			entry.Part.Transparency = 0.85
+		end
+	end
+
+	for part, origSize in pairs(BaseZones) do
+		if not part or not part.Parent or not activeParts[part] then
+			if part and part.Parent then
+				part.Size = origSize
+				part.Transparency = 1
+			end
+			BaseZones[part] = nil
+		end
+	end
+end
+
+-- [[ RENDERSTEPPED ]]
+RunService.RenderStepped:Connect(function()
+	local hrp = getRootPart()
+	local hum = getHumanoid()
+
+	if hrp then
+		for part, info in pairs(ActiveMarkers) do
+			if part and part.Parent and info.Label then
+				local dist = math.floor((part.Position - hrp.Position).Magnitude)
+				info.Label.Text = string.format("%s [%dm]", info.Title, dist)
+			else
+				clearSingleMarker(part)
+			end
+		end
+	end
+
+	if Settings.GlideMode and hrp and hum then
+		local moveDir = hum.MoveDirection
+		local camLook = Camera.CFrame.LookVector
+		local vertical = 0
+
+		if moveDir.Magnitude > 0.05 then
+			vertical = (camLook.Y * 0.65) * moveDir.Magnitude
+		end
+
+		local vel = (moveDir + Vector3.new(0, vertical, 0))
+		if vel.Magnitude > 1 then
+			vel = vel.Unit
+		end
+
+		hrp.AssemblyLinearVelocity = vel * Settings.GlideSpeed
+		if moveDir.Magnitude > 0.05 then
+			local lookTarget = hrp.Position + Vector3.new(moveDir.X, 0, moveDir.Z)
+			hrp.CFrame = CFrame.lookAt(hrp.Position, lookTarget)
+		end
+	end
+
+	if Settings.MountGlide and hum then
+		local vRoot, vModel = getMountRoot()
+		if vRoot then
+			local moveDir = hum.MoveDirection
+			local camLook = Camera.CFrame.LookVector
+			local vertical = 0
+
+			if moveDir.Magnitude > 0.05 then
+				vertical = (camLook.Y * 0.7) * moveDir.Magnitude
+			end
+
+			local vel = (moveDir + Vector3.new(0, vertical, 0))
+			if vel.Magnitude > 1 then
+				vel = vel.Unit
+			end
+
+			vRoot.AssemblyLinearVelocity = vel * Settings.MountGlideSpeed
+
+			if moveDir.Magnitude > 0.05 then
+				local flatLook = Vector3.new(moveDir.X, 0, moveDir.Z)
+				if flatLook.Magnitude > 0.01 then
+					local targetCF = CFrame.lookAt(vRoot.Position, vRoot.Position + flatLook.Unit)
+					if vModel and vModel.PrimaryPart then
+						vModel:PivotTo(CFrame.new(vRoot.Position) * targetCF.Rotation)
+					else
+						vRoot.CFrame = CFrame.new(vRoot.Position) * targetCF.Rotation
+					end
+				end
+			end
+		end
+	end
+
+	if Settings.AimPredict then
+		local targetPart = pickTarget(Settings.PredictFocus, Settings.ShowArea)
+		if targetPart then
+			local desired = CFrame.lookAt(Camera.CFrame.Position, targetPart.Position)
+			Camera.CFrame = Camera.CFrame:Lerp(desired, math.clamp(Settings.PredictEase, 0.05, 1))
+		end
+	end
+end)
+
+-- [[ HEARTBEAT ]]
+RunService.Heartbeat:Connect(function()
+	local hum = getHumanoid()
+	local char = getCharacter()
+
+	if Settings.SteadySpeed and hum then
+		hum.WalkSpeed = Settings.SpeedValue
+	end
+
+	if Settings.PhaseWalk and char then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.CanCollide = false
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while task.wait(0.5) do
+		refreshHelperZones()
+	end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+	if Settings.AirStep then
+		local hum = getHumanoid()
+		if hum then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end)
+
+-- [[ ENVIRONMENT & PERFORMANCE ]]
+local function applyClearView()
+	if Settings.ClearView then
+		Lighting.FogEnd = 1e6
+		Lighting.FogStart = 1e6
+		for _, v in ipairs(Lighting:GetChildren()) do
+			if v:IsA("Atmosphere") then
+				v.Density = 0
+			end
+		end
+	end
+end
+
+local function applyFrameBoost()
+	if Settings.FrameBoost then
+		settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+		for _, v in ipairs(Workspace:GetDescendants()) do
+			if v:IsA("BasePart") then
+				v.Material = Enum.Material.SmoothPlastic
+				v.CastShadow = false
+			elseif v:IsA("ParticleEmitter") or v:IsA("Trail") or v:IsA("Beam") then
+				v.Enabled = false
+			end
+		end
+	end
+end
+
+Lighting.Changed:Connect(function()
+	if Settings.ClearView then applyClearView() end
+end)
+
+-- [[ TABS ]]
+local VisualTab = Window:CreateTab("Markers & View", 4483362458)
+VisualTab:CreateToggle({
+	Name = "Item Marker (Gear, Ammo, Furniture, Etc)",
+	CurrentValue = false,
+	Callback = function(v) Settings.ItemMarker = v; refreshMarkers() end,
+})
+VisualTab:CreateToggle({
+	Name = "Entity Marker",
+	CurrentValue = false,
+	Callback = function(v) Settings.EntityMarker = v; refreshMarkers() end,
+})
+VisualTab:CreateToggle({
+	Name = "No Fog",
+	CurrentValue = false,
+	Callback = function(v) Settings.ClearView = v; if v then applyClearView() end end,
+})
+VisualTab:CreateToggle({
+	Name = "FPS Boost",
+	CurrentValue = false,
+	Callback = function(v) Settings.FrameBoost = v; if v then applyFrameBoost() end end,
+})
+
+local CombatTab = Window:CreateTab("Targeting", 4483362458)
+CombatTab:CreateToggle({
+	Name = "Aim Helper (Head / Weakpoint)",
+	CurrentValue = false,
+	Callback = function(v) Settings.AimHelper = v; refreshHelperZones() end,
+})
+CombatTab:CreateSlider({
+	Name = "Aim Helper Scale",
+	Range = { 2, 15 },
+	Increment = 1,
+	CurrentValue = 6,
+	Callback = function(v) Settings.ZoneScale = v; refreshHelperZones() end,
+})
+CombatTab:CreateDropdown({
+	Name = "Aim Helper Target",
+	Options = { "Weakpoint", "Head" },
+	CurrentOption = { "Weakpoint" },
+	Callback = function(opt) Settings.HelperFocus = opt[1]; refreshHelperZones() end,
+})
+CombatTab:CreateToggle({
+	Name = "Aim Predict (Head / Body / Weakpoint)",
+	CurrentValue = false,
+	Callback = function(v) Settings.AimPredict = v end,
+})
+CombatTab:CreateDropdown({
+	Name = "Aim Predict Target",
+	Options = { "Weakpoint", "Head", "Body" },
+	CurrentOption = { "Weakpoint" },
+	Callback = function(opt) Settings.PredictFocus = opt[1] end,
+})
+CombatTab:CreateToggle({
+	Name = "Show Static Area Circle",
+	CurrentValue = false,
+	Callback = function(v) Settings.ShowArea = v; refreshAreaRing() end,
+})
+CombatTab:CreateSlider({
+	Name = "Area Radius",
+	Range = { 40, 400 },
+	Increment = 5,
+	CurrentValue = 140,
+	Callback = function(v) Settings.AreaRadius = v; refreshAreaRing() end,
+})
+
+local MoveTab = Window:CreateTab("Mobility", 4483362458)
+MoveTab:CreateToggle({
+	Name = "Loop WalkSpeed",
+	CurrentValue = false,
+	Callback = function(v) Settings.SteadySpeed = v end,
+})
+MoveTab:CreateSlider({
+	Name = "WalkSpeed",
+	Range = { 16, 100 },
+	Increment = 1,
+	CurrentValue = 28,
+	Callback = function(v) Settings.SpeedValue = v end,
+})
+MoveTab:CreateToggle({
+	Name = "Infinite Jump",
+	CurrentValue = false,
+	Callback = function(v) Settings.AirStep = v end,
+})
+MoveTab:CreateToggle({
+	Name = "Fly (Sync with Mini Toggle)",
+	CurrentValue = false,
+	Callback = function(v) setGlideState(v) end,
+})
+MoveTab:CreateSlider({
+	Name = "Fly Speed",
+	Range = { 15, 150 },
+	Increment = 5,
+	CurrentValue = 50,
+	Callback = function(v) Settings.GlideSpeed = v end,
+})
+MoveTab:CreateToggle({
+	Name = "Vehicle Fly",
+	CurrentValue = false,
+	Callback = function(v) Settings.MountGlide = v end,
+})
+MoveTab:CreateSlider({
+	Name = "Vehicle Fly Speed",
+	Range = { 20, 250 },
+	Increment = 5,
+	CurrentValue = 80,
+	Callback = function(v) Settings.MountGlideSpeed = v end,
+})
+MoveTab:CreateToggle({
+	Name = "Noclip",
+	CurrentValue = false,
+	Callback = function(v) Settings.PhaseWalk = v end,
+})
